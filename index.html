@@ -90,14 +90,14 @@ const ready = () => { $('run').disabled = !(session && image) || busy; };
 
 async function loadModel() {
   try {
-    const res = await fetch('model/manifest.json', {cache: 'no-cache'});
+    const res = await fetch('manifest.json', {cache: 'no-cache'});
     if (!res.ok) throw new Error('model/manifest.json not found. Upload the "model" folder to the repository.');
     const {parts, bytes} = await res.json();
     const data = new Uint8Array(bytes);
     let offset = 0;
     $('bar').hidden = false;
     for (const name of parts) {
-      const r = await fetch('model/' + name, {cache: 'no-cache'});
+      const r = await fetch(name, {cache: 'no-cache'});
       if (!r.ok) throw new Error('Missing file model/' + name);
       const reader = r.body.getReader();
       for (;;) {
