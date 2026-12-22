@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Road Segmentation from Aerial Images</title>
+<style>
+:root{--bg:#f4f5f3;--card:#fff;--ink:#17201c;--muted:#5d6963;--line:#d9ded9;--accent:#c2410c}
+*{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+main{max-width:1040px;margin:0 auto;padding:32px 18px 48px}
+h1{font-size:clamp(26px,4vw,38px);line-height:1.15;letter-spacing:-.02em}
+h1+p{color:var(--muted);max-width:62ch;margin-top:8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-top:18px}
+#drop{display:block;border:2px dashed var(--line);border-radius:10px;padding:34px 16px;text-align:center;cursor:pointer}
+#drop.over,#drop:hover{border-color:var(--accent)}
+#drop strong{display:block;font-size:17px}
+#drop span,.small{color:var(--muted);font-size:14px}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+#drop:focus-within{outline:2px solid var(--accent)}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:14px}
+button,.btn{font:inherit;font-size:14px;padding:9px 16px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+button:disabled{opacity:.45;cursor:default}
+progress{width:100%;height:8px;margin-top:12px;accent-color:var(--accent)}
+#status{margin-top:10px;font-size:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:14px}
+figure canvas{width:100%;height:auto;border-radius:8px;background:#000;display:block}
+figcaption{font-size:14px;color:var(--muted);margin-top:6px}
+.stats{display:flex;gap:28px;flex-wrap:wrap;margin-bottom:14px}
+.stats b{display:block;font-size:26px;font-variant-numeric:tabular-nums}
+.stats span{font-size:13px;color:var(--muted)}
+input[type=range]{accent-color:var(--accent)}
+footer{margin-top:22px;font-size:14px;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Road Segmentation from Aerial Images</h1>
+  <p>Upload an aerial photo and a U-Net (ResNet34 encoder) marks the road pixels. The model runs inside your browser, so your image is not uploaded anywhere.</p>
+
+  <section class="card">
+    <label id="drop">
+      <strong>Choose an aerial image or drop it here</strong>
+      <span>TIFF, PNG or JPG</span>
+      <input type="file" id="file" accept=".tif,.tiff,.png,.jpg,.jpeg">
+    </label>
+    <div class="row">
+      <button class="primary" id="run" disabled>Detect roads</button>
+      <label class="small">True mask (optional, for IoU score): <span class="btn">Choose file<input type="file" id="truth" accept=".tif,.tiff,.png"></span></label>
+      <span class="small" id="truthName"></span>
+    </div>
+    <progress id="bar" max="1" value="0" hidden></progress>
+    <div id="status" role="status">Loading model…</div>
+  </section>
+
+  <section class="card" id="results" hidden>
+    <div class="stats">
+      <div><b id="pct"></b><span>of image detected as road</span></div>
+      <div><b id="time"></b><span>inference time</span></div>
+      <div id="iouBox" hidden><b id="iou"></b><span>road IoU against true mask</span></div>
+    </div>
+    <div class="grid">
+      <figure><canvas id="cIn" width="512" height="512"></canvas><figcaption>Input (resized to 512×512)</figcaption></figure>
+      <figure><canvas id="cMask" width="512" height="512"></canvas><figcaption>Predicted mask (white = road)</figcaption></figure>
+      <figure><canvas id="cOver" width="512" height="512"></canvas><figcaption>Overlay</figcaption></figure>
+    </div>
+    <div class="row">
+      <label class="small">Threshold <input type="range" id="thr" min="0.05" max="0.95" step="0.05" value="0.5"> <span id="thrVal">0.50</span></label>
+      <button id="save">Download mask</button>
+    </div>
+  </section>
+
+  <footer>Cloud Computing project · Trained in Google Colab with PyTorch · Hosted on GitHub Pages</footer>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/utif@3.1.0/UTIF.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js"></script>
+<script>
+const S = 512;
+const $ = id => document.getElementById(id);
+ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+
+let session = null, image = null, truth = null, probs = null, busy = false;
+let imageJob = 0, truthJob = 0;
+
+const status = text => { $('status').textContent = text; };
+const ready = () => { $('run').disabled = !(session && image) || busy; };
+
+async function loadModel() {
+  try {
+    const res = await fetch('model/manifest.json', {cache: 'no-cache'});
+    if (!res.ok) throw new Error('model/manifest.json not found. Upload the "model" folder to the repository.');
+    const {parts, bytes} = await res.json();
+    const data = new Uint8Array(bytes);
+    let offset = 0;
+    $('bar').hidden = false;
+    for (const name of parts) {
+      const r = await fetch('model/' + name, {cache: 'no-cache'});
+      if (!r.ok) throw new Error('Missing file model/' + name);
+      const reader = r.body.getReader();
+      for (;;) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        data.set(value, offset);
+        offset += value.length;
+        $('bar').value = offset / bytes;
+        status(`Downloading model… ${Math.round(offset / 1e6)} of ${Math.round(bytes / 1e6)} MB`);
+      }
+    }
+    if (offset !== bytes) throw new Error('Model files are incomplete. Upload all parts again.');
+    status('Starting model…');
+    session = await ort.InferenceSession.create(data, {executionProviders: ['wasm']});
+    status(image ? 'Ready. Press "Detect roads".' : 'Model ready. Choose an image.');
+  } catch (e) {
+    status('Could not load the model: ' + e.message);
+  }
+  $('bar').hidden = true;
+  ready();
+}
+
+// read any supported file into {data: RGBA, width, height}
+async function decode(file) {
+  if (/\.tiff?$/i.test(file.name)) {
+    const buf = await file.arrayBuffer();
+    const ifd = UTIF.decode(buf)[0];
+    UTIF.decodeImage(buf, ifd);
+    if (!ifd.width || !ifd.height) throw new Error('Unreadable TIFF');
+    return {data: UTIF.toRGBA8(ifd), width: ifd.width, height: ifd.height};
+  }
+  const bmp = await createImageBitmap(file);
+  const c = document.createElement('canvas');
+  c.width = bmp.width; c.height = bmp.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(bmp, 0, 0);
+  return ctx.getImageData(0, 0, c.width, c.height);
+}
+
+// same bilinear resize as cv2.resize, which was used during training
+function resize({data, width, height}) {
+  const out = new Uint8ClampedArray(S * S * 4);
+  const axis = (i, size) => {
+    const p = Math.max(0, (i + 0.5) * size / S - 0.5);
+    const a = Math.min(size - 1, Math.floor(p));
+    return [a, Math.min(size - 1, a + 1), p - a];
+  };
+  for (let y = 0; y < S; y++) {
+    const [y0, y1, fy] = axis(y, height);
+    for (let x = 0; x < S; x++) {
+      const [x0, x1, fx] = axis(x, width);
+      for (let c = 0; c < 3; c++) {
+        const top = data[(y0 * width + x0) * 4 + c] * (1 - fx) + data[(y0 * width + x1) * 4 + c] * fx;
+        const bot = data[(y1 * width + x0) * 4 + c] * (1 - fx) + data[(y1 * width + x1) * 4 + c] * fx;
+        out[(y * S + x) * 4 + c] = Math.round(top * (1 - fy) + bot * fy);
+      }
+      out[(y * S + x) * 4 + 3] = 255;
+    }
+  }
+  return new ImageData(out, S, S);
+}
+
+async function pickImage(file) {
+  if (!file) return;
+  const job = ++imageJob;
+  image = null; probs = null; truth = null; truthJob++;
+  $('truth').value = ''; $('truthName').textContent = '';
+  $('results').hidden = true; ready();
+  status('Reading image…');
+  try {
+    const next = resize(await decode(file));
+    if (job !== imageJob) return;
+    image = next;
+    status(session ? `${file.name} ready. Press "Detect roads".` : `${file.name} read. Waiting for the model…`);
+  } catch (e) {
+    if (job === imageJob) status('Could not read that image. Try a TIFF, PNG or JPG file.');
+  }
+  ready();
+}
+
+async function pickTruth(file) {
+  if (!file) return;
+  const job = ++truthJob;
+  truth = null;
+  try {
+    const next = resize(await decode(file));
+    if (job !== truthJob) return;
+    truth = next;
+    $('truthName').textContent = file.name;
+  } catch (e) {
+    if (job === truthJob) $('truthName').textContent = 'Could not read mask';
+  }
+  if (probs) draw();
+}
+
+async function run() {
+  busy = true; ready();
+  status('Detecting roads… this can take a while, and the page may pause.');
+  await new Promise(r => setTimeout(r, 50));
+  const job = imageJob;
+  try {
+    const input = new Float32Array(3 * S * S);
+    for (let i = 0; i < S * S; i++)
+      for (let c = 0; c < 3; c++) input[c * S * S + i] = image.data[i * 4 + c] / 255;
+    const start = performance.now();
+    const out = await session.run({image: new ort.Tensor('float32', input, [1, 3, S, S])});
+    if (job === imageJob) {
+      probs = out.mask.data;
+      $('time').textContent = ((performance.now() - start) / 1000).toFixed(1) + ' s';
+      $('results').hidden = false;
+      draw();
+      status('Done.');
+    }
+  } catch (e) {
+    status('Detection failed: ' + e.message);
+  }
+  busy = false; ready();
+}
+
+function draw() {
+  const t = Number($('thr').value);
+  $('thrVal').textContent = t.toFixed(2);
+  const mask = new ImageData(S, S);
+  const over = new ImageData(new Uint8ClampedArray(image.data), S, S);
+  let road = 0, inter = 0, union = 0;
+  for (let i = 0; i < S * S; i++) {
+    const on = probs[i] > t, j = i * 4;
+    mask.data.fill(on ? 255 : 0, j, j + 3);
+    mask.data[j + 3] = 255;
+    if (on) {
+      road++;
+      over.data[j]     = over.data[j] * 0.35 + 255 * 0.65;
+      over.data[j + 1] = over.data[j + 1] * 0.35 + 90 * 0.65;
+      over.data[j + 2] = over.data[j + 2] * 0.35;
+    }
+    if (truth) {
+      const real = truth.data[j] > 0;
+      if (on && real) inter++;
+      if (on || real) union++;
+    }
+  }
+  $('cIn').getContext('2d').putImageData(image, 0, 0);
+  $('cMask').getContext('2d').putImageData(mask, 0, 0);
+  $('cOver').getContext('2d').putImageData(over, 0, 0);
+  $('pct').textContent = (road / (S * S) * 100).toFixed(2) + '%';
+  $('iouBox').hidden = !truth;
+  if (truth) $('iou').textContent = union ? (inter / union * 100).toFixed(1) + '%' : 'n/a';
+}
+
+$('file').onchange = e => pickImage(e.target.files[0]);
+$('truth').onchange = e => pickTruth(e.target.files[0]);
+$('run').onclick = run;
+$('thr').oninput = () => { if (probs) draw(); };
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = $('cMask').toDataURL('image/png');
+  a.download = 'road_mask.png';
+  a.click();
+};
+const drop = $('drop');
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); pickImage(e.dataTransfer.files[0]); };
+
+loadModel();
+</script>
+</body>
+</html>
