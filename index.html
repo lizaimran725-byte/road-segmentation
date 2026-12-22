@@ -83,7 +83,7 @@ const $ = id => document.getElementById(id);
 ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 
 let session = null, image = null, truth = null, probs = null, busy = false;
-let imageJob = 0, truthJob = 0;
+let imageJob = 0, truthJob = 0, loadError = '';
 
 const status = text => { $('status').textContent = text; };
 const ready = () => { $('run').disabled = !(session && image) || busy; };
@@ -114,7 +114,8 @@ async function loadModel() {
     session = await ort.InferenceSession.create(data, {executionProviders: ['wasm']});
     status(image ? 'Ready. Press "Detect roads".' : 'Model ready. Choose an image.');
   } catch (e) {
-    status('Could not load the model: ' + e.message);
+    loadError = 'Could not load the model: ' + e.message;
+    status(loadError);
   }
   $('bar').hidden = true;
   ready();
@@ -171,7 +172,7 @@ async function pickImage(file) {
     const next = resize(await decode(file));
     if (job !== imageJob) return;
     image = next;
-    status(session ? `${file.name} ready. Press "Detect roads".` : `${file.name} read. Waiting for the model…`);
+    status(session ? `${file.name} ready. Press "Detect roads".` : loadError || `${file.name} read. Waiting for the model…`);
   } catch (e) {
     if (job === imageJob) status('Could not read that image. Try a TIFF, PNG or JPG file.');
   }
